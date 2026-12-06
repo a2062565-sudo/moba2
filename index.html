@@ -1,0 +1,1446 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Mini MOBA — Canvas</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#04070b;cursor:crosshair;user-select:none;font-family:sans-serif;touch-action:none;-webkit-tap-highlight-color:transparent;}
+  canvas{display:block;outline:none;touch-action:none;}
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0"></canvas>
+<script>
+"use strict";
+
+/* =========================================================
+   УТИЛИТЫ
+   ========================================================= */
+const rnd  = (a,b)=>a+Math.random()*(b-a);
+const clamp= (v,a,b)=>v<a?a:(v>b?b:v);
+const lerp = (a,b,t)=>a+(b-a)*t;
+const TAU  = Math.PI*2;
+function dist(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return Math.sqrt(dx*dx+dy*dy); }
+function distXY(x1,y1,x2,y2){ const dx=x2-x1, dy=y2-y1; return Math.sqrt(dx*dx+dy*dy); }
+
+/* =========================================================
+   ОПРЕДЕЛЕНИЕ УСТРОЙСТВА
+   ========================================================= */
+const isMobile = (navigator.maxTouchPoints || 0) > 0;
+let lastInputWasTouch = false;
+
+/* =========================================================
+   КАНВАС
+   ========================================================= */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W=0, H=0, DPR=1;
+
+let uiLayout = {
+  joystick: { baseX: 0, baseY: 0, radius: 90 },
+  abilities: [],
+  shop: { x: 0, y: 0, radius: 40 },
+  zoomIn: { x: 0, y: 0, radius: 25 },
+  zoomOut: { x: 0, y: 0, radius: 25 }
+};
+
+function computeUILayout(){
+  const jr = Math.min(90, H * 0.16);
+  uiLayout.joystick = {
+    baseX: jr + 30, baseY: H - jr - 30, radius: jr
+  };
+  const br = Math.min(48, H * 0.09);
+  const spacing = br * 2 + 12;
+  const cx = W - spacing - br - 30;
+  const cy = H - spacing - br - 30;
+  uiLayout.abilities = [
+    { key:'Q', x: cx - spacing/2, y: cy + spacing/2, radius: br, index: 0 },
+    { key:'W', x: cx + spacing/2, y: cy + spacing/2, radius: br, index: 1 },
+    { key:'E', x: cx - spacing/2, y: cy - spacing/2, radius: br, index: 2 },
+    { key:'R', x: cx + spacing/2, y: cy - spacing/2, radius: br, index: 3 }
+  ];
+  uiLayout.shop = { x: W - 60, y: 60, radius: 36 };
+  uiLayout.zoomIn  = { x: W - 45, y: 150, radius: 24 };
+  uiLayout.zoomOut = { x: W - 45, y: 210, radius: 24 };
+}
+
+function resize(){
+  DPR = Math.min(window.devicePixelRatio||1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width  = Math.floor(W*DPR);
+  canvas.height = Math.floor(H*DPR);
+  canvas.style.width  = W+'px';
+  canvas.style.height = H+'px';
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  computeUILayout();
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* =========================================================
+   КОНСТАНТЫ МИРА
+   ========================================================= */
+const MAP = 2000;
+const R = 0, D = 1;
+const TEAM_COLOR = ['#5fe07a', '#ff5a4a'];
+const ANCIENT_POS = [ {x:250,y:1770}, {x:1750,y:230} ];
+const FOUNTAIN    = [ {x:370,y:1650}, {x:1630,y:350} ];
+
+const LANES = {
+  top: [{x:430,y:1540},{x:360,y:1150},{x:310,y:700},{x:330,y:420},{x:520,y:300},{x:900,y:275},{x:1350,y:275},{x:1640,y:330}],
+  mid: [{x:430,y:1540},{x:650,y:1320},{x:870,y:1100},{x:1100,y:870},{x:1320,y:650},{x:1640,y:330}],
+  bot: [{x:430,y:1540},{x:750,y:1690},{x:1100,y:1740},{x:1450,y:1720},{x:1680,y:1560},{x:1750,y:1250},{x:1750,y:850},{x:1720,y:520},{x:1640,y:330}]
+};
+const LANE_NAMES = ['top','mid','bot'];
+
+const TOWER_DEFS = [
+  [0, 380, 1120], [0, 320,  620], [0, 640, 1330], [0, 830, 1140],
+  [0, 800, 1700], [0,1300, 1740], [1,1420,  280], [1, 820,  280],
+  [1,1360,  620], [1,1170,  830], [1,1760, 1300], [1,1760,  780]
+];
+
+const SHOP_ITEMS = [
+  { name: 'Зелье HP',   desc: '+150 HP',       cost: 50,  color: '#5fe07a', apply: h => { h.hp = Math.min(h.maxHp, h.hp + 150); } },
+  { name: 'Зелье MP',   desc: '+100 MP',       cost: 50,  color: '#4a90e2', apply: h => { h.mana = Math.min(h.maxMana, h.mana + 100); } },
+  { name: 'Книга Урона', desc: '+15 урона',    cost: 200, color: '#ff5a4a', apply: h => { h.attackDamage += 15; } },
+  { name: 'Книга HP',   desc: '+150 макс.HP',  cost: 200, color: '#5fe07a', apply: h => { h.maxHp += 150; h.hp += 150; } },
+  { name: 'Сапоги',     desc: '+30 скорости',  cost: 150, color: '#ffaa00', apply: h => { h.speed += 30; } },
+  { name: 'Меч Героя',  desc: '+40 урона',     cost: 500, color: '#ff3333', apply: h => { h.attackDamage += 40; } }
+];
+
+/* =========================================================
+   ГЛОБАЛЬНОЕ СОСТОЯНИЕ
+   ========================================================= */
+let appState = 'menu';
+let selectedClass = 0;
+let units = [], projectiles = [], particles = [], effects = [], floats = [];
+let player = null, ancientR = null, ancientD = null, game = null;
+let cam = {x:0,y:0}, camOffset = {x:0,y:0};
+let zoom = 1.0;
+let shopOpen = false;
+let courier = null;
+let shieldCache = {0:false,1:false}, shieldMsgCd = 0;
+const mouse = {x:0, y:0};
+let keys = {};
+
+// Touch state
+const touchState = {
+  joystick: { active: false, id: null, startX: 0, startY: 0, dx: 0, dy: 0, strength: 0 },
+  mapTouches: new Map(),   // id -> { startX, startY, curX, curY, lastX, lastY, startTime, moved }
+  twoFinger: null,         // { startDist, startZoom, lastAvgX, lastAvgY }
+};
+
+/* =========================================================
+   ХЕЛПЕРЫ
+   ========================================================= */
+function screenToWorld(sx, sy){
+  return { x: (sx - W/2) / zoom + cam.x, y: (sy - H/2) / zoom + cam.y };
+}
+function canShop(){
+  if(!player) return false;
+  if(player.dead) return true;
+  return distXY(player.x, player.y, FOUNTAIN[R].x, FOUNTAIN[R].y) < 320;
+}
+
+/* =========================================================
+   КАРТА
+   ========================================================= */
+const mapCanvas = document.createElement('canvas');
+mapCanvas.width = MAP; mapCanvas.height = MAP;
+let mapReady = false;
+
+function distToPolyline(px, py, pts){
+  let best = Infinity;
+  for(let i=0;i<pts.length-1;i++){
+    const a=pts[i], b=pts[i+1];
+    const dx=b.x-a.x, dy=b.y-a.y;
+    const l2 = dx*dx+dy*dy;
+    let t = l2>0 ? ((px-a.x)*dx + (py-a.y)*dy)/l2 : 0;
+    t = clamp(t,0,1);
+    const d = Math.hypot(px-(a.x+dx*t), py-(a.y+dy*t));
+    if(d<best) best=d;
+  }
+  return best;
+}
+
+function buildMap(){
+  const g = mapCanvas.getContext('2d');
+  g.fillStyle = '#152a1c'; g.fillRect(0,0,MAP,MAP);
+  for(let i=0;i<900;i++){
+    const x=Math.random()*MAP, y=Math.random()*MAP, r=rnd(25,140);
+    g.fillStyle = Math.random()<0.5 ? `rgba(40,80,50,0.2)` : `rgba(20,50,30,0.2)`;
+    g.beginPath(); g.arc(x,y,r,0,TAU); g.fill();
+  }
+  g.save(); g.translate(MAP/2, MAP/2); g.rotate(Math.PI/4);
+  const rg = g.createLinearGradient(0,-110,0,110);
+  rg.addColorStop(0,'rgba(30,70,110,0.1)'); rg.addColorStop(0.5,'rgba(70,150,215,0.8)'); rg.addColorStop(1,'rgba(30,70,110,0.1)');
+  g.fillStyle = rg; g.fillRect(-MAP*1.5, -110, MAP*3, 220); g.restore();
+
+  g.lineCap = 'round'; g.lineJoin = 'round';
+  for(const n of LANE_NAMES){
+    const pts = LANES[n];
+    g.strokeStyle = '#4a3d26'; g.lineWidth = 100;
+    g.beginPath(); g.moveTo(pts[0].x, pts[0].y);
+    for(let i=1;i<pts.length;i++) g.lineTo(pts[i].x, pts[i].y);
+    g.stroke();
+    g.strokeStyle = '#5d4d31'; g.lineWidth = 80; g.stroke();
+  }
+  function nearLane(x,y){ return LANE_NAMES.some(n=>distToPolyline(x,y,LANES[n]) < 105); }
+  for(let i=0;i<1400;i++){
+    const x=rnd(30,MAP-30), y=rnd(30,MAP-30);
+    if(nearLane(x,y)) continue;
+    const r=rnd(9,18);
+    g.fillStyle='rgba(0,0,0,0.35)'; g.beginPath(); g.arc(x+4,y+5,r,0,TAU); g.fill();
+    g.fillStyle=`rgb(${18+rnd(0,18)|0},${52+rnd(0,38)|0},${28+rnd(0,22)|0})`;
+    g.beginPath(); g.arc(x,y,r,0,TAU); g.fill();
+  }
+  mapReady = true;
+}
+
+/* =========================================================
+   ЮНИТЫ
+   ========================================================= */
+function makeUnit(o){
+  const u = Object.assign({
+    team:0, kind:'creep', x:0, y:0, radius:12, maxHp:100, hp:100, speed:100,
+    attackDamage:10, attackRange:60, attackCooldown:1, attackTimer:0,
+    aggroRange:250, ranged:false, dead:false, target:null,
+    pathIndex:0, pathDir:1, lane:'mid', slowT:0, slowAmt:0, gold:0, xp:0, level:1,
+    shieldT: 0
+  }, o);
+  u.hp = u.maxHp; units.push(u); return u;
+}
+function makeTower(team,x,y){ return makeUnit({team,x,y,kind:'tower',radius:26,maxHp:600,speed:0,attackDamage:62,attackRange:340,attackCooldown:1.05,aggroRange:350,ranged:true,gold:180,xp:120}); }
+function makeAncient(team,x,y){ return makeUnit({team,x,y,kind:'ancient',radius:58,maxHp:4000,speed:0,attackDamage:0,attackRange:0,aggroRange:0}); }
+function makeHero(team,x,y,isPlayer,lane,heroClass){
+  const h = makeUnit({team,x,y,kind:'hero',radius:16,speed:150,attackCooldown:0.82,aggroRange:340,isPlayer:!!isPlayer,lane:lane||'mid',kills:0,deaths:0,gold:0,level:1,xp:0,xpNeed:120,respawnTimer:0,attackTarget:null,moveTarget:null,heroClass:heroClass||0,buybackCd:0,buybackCdMax:60});
+  if (heroClass === 1) { h.maxHp = 600; h.maxMana = 450; h.attackDamage = 40; h.attackRange = 175; h.ranged = true; }
+  else if (heroClass === 2) { h.maxHp = 950; h.maxMana = 200; h.attackDamage = 65; h.attackRange = 60; h.ranged = false; }
+  else { h.maxHp = 700; h.maxMana = 300; h.attackDamage = 52; h.attackRange = 190; h.ranged = true; }
+  h.hp = h.maxHp; h.mana = h.maxMana;
+  const path = LANES[h.lane];
+  h.pathIndex = (team===R) ? 1 : path.length-2;
+  h.pathDir = (team===R) ? 1 : -1;
+  return h;
+}
+function initCourier(){
+  courier = { x: FOUNTAIN[R].x + 60, y: FOUNTAIN[R].y + 60, radius: 10, speed: 280, items: [], state: 'idle' };
+}
+function updateCourier(dt){
+  if(!courier || !player) return;
+  if(courier.state === 'toHero'){
+    if(player.dead){ courier.state = 'toBase'; return; }
+    const dx = player.x - courier.x, dy = player.y - courier.y;
+    const d = Math.hypot(dx, dy);
+    if(d < 45){
+      for(const item of courier.items){ item.apply(player); addFloat(player.x, player.y - 60, item.name, item.color, 1.8); }
+      courier.items = []; courier.state = 'toBase';
+    } else { courier.x += (dx/d) * courier.speed * dt; courier.y += (dy/d) * courier.speed * dt; }
+  } else if(courier.state === 'toBase'){
+    const dx = FOUNTAIN[R].x - courier.x, dy = FOUNTAIN[R].y - courier.y;
+    const d = Math.hypot(dx, dy);
+    if(d < 45){ courier.state = 'idle'; }
+    else { courier.x += (dx/d) * courier.speed * dt; courier.y += (dy/d) * courier.speed * dt; }
+  }
+}
+
+/* =========================================================
+   СПОСОБНОСТИ
+   ========================================================= */
+function setupPlayerAbilities(h, heroClass){
+  if (heroClass === 1) {
+    h.abilities = [
+      { key:'Q', name:'Тайная стрела', cd:3.0, mana:25, cdLeft:0, cast:(h,x,y)=>{ const a=Math.atan2(y-h.y,x-h.x); projectiles.push({kind:'linear',x:h.x,y:h.y,vx:Math.cos(a)*820,vy:Math.sin(a)*820,life:0.95,radius:11,pierce:true,hitSet:new Set(),damage:120+(h.level-1)*18,team:h.team,owner:h,color:'#66ccff'}); } },
+      { key:'W', name:'Морозная нова', cd:8.0, mana:55, cdLeft:0, cast:(h)=>{ const rad=230; for(const u of units) if(!u.dead && u.team!==h.team && dist(h,u)<rad+u.radius){ applyDamage(u,85+(h.level-1)*14,h); u.slowT=2.6; u.slowAmt=0.5; } effects.push({kind:'ring',x:h.x,y:h.y,r0:20,r1:rad,t:0,dur:0.55,color:'#88ddff',width:6}); } },
+      { key:'E', name:'Мерцание', cd:10, mana:40, cdLeft:0, cast:(h,x,y)=>{ let dx=x-h.x, dy=y-h.y; const d=Math.hypot(dx,dy), MAXD=270; if(d>MAXD){ dx=dx/d*MAXD; dy=dy/d*MAXD; } h.x=clamp(h.x+dx,30,MAP-30); h.y=clamp(h.y+dy,30,MAP-30); h.moveTarget=null; h.attackTarget=null; burst(h.x,h.y,16,'#c58bff',0.45,200); } },
+      { key:'R', name:'Метеор', cd:40, mana:110, cdLeft:0, cast:(h,x,y)=>{ effects.push({kind:'aoe',x,y,r:185,delay:0.95,t:0,dur:0.7,damage:430+(h.level-1)*55,team:h.team,owner:h,color:'#ff8a3d',done:false}); } }
+    ];
+  } else if (heroClass === 2) {
+    h.abilities = [
+      { key:'Q', name:'Рассекающий удар', cd:5.0, mana:30, cdLeft:0, cast:(h)=>{ const rad=160; for(const u of units) if(!u.dead && u.team!==h.team && dist(h,u)<rad+u.radius){ applyDamage(u,140+(h.level-1)*20,h); } effects.push({kind:'ring',x:h.x,y:h.y,r0:20,r1:rad,t:0,dur:0.3,color:'#ffaa00',width:8}); } },
+      { key:'W', name:'Исцеление', cd:12, mana:50, cdLeft:0, cast:(h)=>{ h.hp=Math.min(h.maxHp,h.hp+250+h.level*20); effects.push({kind:'ring',x:h.x,y:h.y,r0:10,r1:60,t:0,dur:0.5,color:'#5fe07a',width:5}); addFloat(h.x,h.y-40,'+HP','#5fe07a',1.0); } },
+      { key:'E', name:'Рывок', cd:9, mana:30, cdLeft:0, cast:(h,x,y)=>{ let dx=x-h.x, dy=y-h.y; const d=Math.hypot(dx,dy), MAXD=350; if(d>MAXD){ dx=dx/d*MAXD; dy=dy/d*MAXD; } h.x=clamp(h.x+dx,30,MAP-30); h.y=clamp(h.y+dy,30,MAP-30); h.moveTarget=null; h.attackTarget=null; burst(h.x,h.y,16,'#ffaa00',0.4,150); } },
+      { key:'R', name:'Божественный щит', cd:35, mana:80, cdLeft:0, cast:(h)=>{ h.hp=Math.min(h.maxHp,h.hp+500); h.shieldT = 5.0; effects.push({kind:'ring',x:h.x,y:h.y,r0:10,r1:100,t:0,dur:0.6,color:'#ffffff',width:6}); } }
+    ];
+  } else {
+    h.abilities = [
+      { key:'Q', name:'Мощный выстрел', cd:4.0, mana:25, cdLeft:0, cast:(h,x,y)=>{ const a=Math.atan2(y-h.y,x-h.x); projectiles.push({kind:'linear',x:h.x,y:h.y,vx:Math.cos(a)*1000,vy:Math.sin(a)*1000,life:1.2,radius:10,pierce:true,hitSet:new Set(),damage:160+(h.level-1)*22,team:h.team,owner:h,color:'#ffdd66'}); } },
+      { key:'W', name:'Веер стрел', cd:7.0, mana:40, cdLeft:0, cast:(h,x,y)=>{ const baseA = Math.atan2(y-h.y,x-h.x); for(let i=-1;i<=1;i++){ const a = baseA + i*0.25; projectiles.push({kind:'linear',x:h.x,y:h.y,vx:Math.cos(a)*700,vy:Math.sin(a)*700,life:0.8,radius:8,pierce:false,damage:100+(h.level-1)*10,team:h.team,owner:h,color:'#ffbb33'}); } } },
+      { key:'E', name:'Прыжок назад', cd:8, mana:30, cdLeft:0, cast:(h,x,y)=>{ let dx=h.x-x, dy=h.y-y; const d=Math.hypot(dx,dy), MAXD=250; if(d>0){ dx=dx/d*MAXD; dy=dy/d*MAXD; } h.x=clamp(h.x+dx,30,MAP-30); h.y=clamp(h.y+dy,30,MAP-30); h.moveTarget=null; h.attackTarget=null; burst(h.x,h.y,10,'#ffdd66',0.3,150); } },
+      { key:'R', name:'Дождь стрел', cd:45, mana:90, cdLeft:0, cast:(h,x,y)=>{ effects.push({kind:'aoe',x,y,r:200,delay:0.8,t:0,dur:1.5,damage:80,team:h.team,owner:h,color:'#ffdd66',done:false,isRain:true}); } }
+    ];
+  }
+}
+function setupAIAbilities(h){
+  h.abilities = [
+    { key:'Q', cd:5, mana:40, cdLeft:2, cast:(h,tx,ty)=>{ const a=Math.atan2(ty-h.y,tx-h.x); projectiles.push({kind:'linear',x:h.x,y:h.y,vx:Math.cos(a)*640,vy:Math.sin(a)*640,life:1.1,radius:10,pierce:false,damage:110+h.level*12,team:h.team,owner:h,color:'#ff7a3d'}); } },
+    { key:'W', cd:14, mana:50, cdLeft:6, cast:(h)=>{ h.hp=Math.min(h.maxHp,h.hp+220); effects.push({kind:'ring',x:h.x,y:h.y,r0:10,r1:70,t:0,dur:0.5,color:'#5fe07a',width:4}); } }
+  ];
+}
+
+/* =========================================================
+   ЭФФЕКТЫ И БОЙ
+   ========================================================= */
+function burst(x,y,count,color,speed,life){
+  for(let i=0;i<count;i++){
+    const a=Math.random()*TAU, s=rnd(speed*0.2,speed);
+    particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:rnd(0.2,life),maxLife:life,color,size:rnd(2,5)});
+  }
+}
+function addFloat(x,y,text,color,dur){ floats.push({x,y,text,color,life:dur,maxLife:dur}); }
+function applyDamage(t,amount,source){
+  if(!t || t.dead) return;
+  if(t.kind==='ancient' && shieldCache[t.team]){
+    if(source===player && shieldMsgCd<=0){ addFloat(t.x,t.y-90,'ЩИТ','#7fd4ff',1.0); shieldMsgCd=0.9; }
+    return;
+  }
+  if (t.shieldT > 0) amount *= 0.5;
+  t.hp -= amount;
+  if(source===player || t===player) addFloat(t.x+rnd(-12,12),t.y-t.radius-6,Math.round(amount),source===player?'#fff':'#ff7070',0.85);
+  if(t.hp<=0) killUnit(t,source);
+}
+function killUnit(u,killer){
+  if(u.dead) return;
+  u.dead = true;
+  burst(u.x,u.y, u.kind==='ancient'?90:(u.kind==='hero'?34:14), TEAM_COLOR[u.team], u.kind==='ancient'?1.4:0.6, u.kind==='ancient'?460:220);
+  if(u.kind==='ancient'){ game.state='over'; appState='over'; game.winner=1-u.team; return; }
+  if(u.kind==='hero'){
+    u.respawnTimer = 8+u.level*1.6; u.deaths++;
+    if(killer && killer.kind==='hero' && killer.team!==u.team){
+      killer.kills++; killer.gold+=260; addXP(killer,200);
+      if(killer===player) addFloat(u.x,u.y-46,'УБИЙСТВО!','#ffdd66',1.6);
+    }
+    if(u===player) addFloat(u.x,u.y-46,'ВЫ ПОГИБЛИ','#ff5555',1.8);
+    return;
+  }
+  const gold=u.gold||0, xp=u.xp||0;
+  for(const h of units){
+    if(h.kind==='hero' && !h.dead && h.team!==u.team && dist(h,u)<720){
+      addXP(h, h===killer?xp:xp*0.5);
+      if(h===killer) h.gold+=gold;
+    }
+  }
+}
+function addXP(h,amount){
+  if(!amount) return;
+  h.xp += amount;
+  while(h.xp >= h.xpNeed){
+    h.xp-=h.xpNeed; h.level++; h.xpNeed=100+h.level*90;
+    h.maxHp+=70; h.hp+=70; h.maxMana+=35; h.mana+=35; h.attackDamage+=7;
+    addFloat(h.x,h.y-56,'УРОВЕНЬ '+h.level,'#ffe066',1.6);
+    burst(h.x,h.y,22,'#ffe066',0.9,200);
+  }
+}
+function respawnHero(h){
+  h.dead=false; h.hp=h.maxHp; if(h.mana!==undefined) h.mana=h.maxMana;
+  const f=FOUNTAIN[h.team];
+  h.x=f.x+rnd(-26,26); h.y=f.y+rnd(-26,26);
+  h.target=null; h.attackTarget=null; h.moveTarget=null; h.attackTimer=0;
+  if(h.abilities) for(const ab of h.abilities) ab.cdLeft=0;
+  const path=LANES[h.lane];
+  h.pathIndex=(h.team===R)?1:path.length-2;
+  h.pathDir=(h.team===R)?1:-1;
+  if(h===player) h.buybackCd = h.buybackCdMax;
+}
+function buyback(){
+  if(!player || !player.dead) return;
+  const cost = 200 + player.level * 50;
+  if(player.gold < cost) return;
+  if(player.buybackCd > 0) return;
+  player.gold -= cost;
+  respawnHero(player);
+  addFloat(player.x, player.y-60, 'ВЫКУП!', '#5fe07a', 2.0);
+  burst(player.x, player.y, 30, '#5fe07a', 0.8, 300);
+}
+function buyItem(index){
+  if(!player) return;
+  const item = SHOP_ITEMS[index];
+  if(player.gold < item.cost) return;
+  player.gold -= item.cost;
+  const nearFountain = player.dead || distXY(player.x, player.y, FOUNTAIN[R].x, FOUNTAIN[R].y) < 320;
+  if(nearFountain){
+    item.apply(player);
+    addFloat(player.x, player.y - 60, item.name, item.color, 1.5);
+    burst(player.x, player.y, 10, item.color, 0.4, 150);
+  } else if(courier){
+    courier.items.push(item);
+    courier.state = 'toHero';
+    addFloat(player.x, player.y - 60, 'Курьер везёт: ' + item.name, '#aaa', 1.8);
+  }
+}
+function findEnemy(u,range,preferCreeps){
+  let best=null, bd=Infinity;
+  for(const e of units){
+    if(e.dead || e.team===u.team) continue;
+    if(e.kind==='ancient' && shieldCache[e.team]) continue;
+    const d=dist(u,e);
+    if(d-e.radius>range) continue;
+    let score=d;
+    if(preferCreeps && e.kind==='creep') score-=6000;
+    if(score<bd){ bd=score; best=e; }
+  }
+  return best;
+}
+function updateShieldCache(){
+  shieldCache[0]=false; shieldCache[1]=false;
+  for(const u of units) if(u.kind==='tower' && !u.dead) shieldCache[u.team]=true;
+}
+
+/* =========================================================
+   ИНИЦИАЛИЗАЦИЯ
+   ========================================================= */
+function startGame(){
+  appState = 'playing';
+  units=[]; projectiles=[]; particles=[]; effects=[]; floats=[];
+  shieldCache={0:false,1:false}; shieldMsgCd=0; camOffset={x:0,y:0}; keys={};
+  zoom = 1.0; shopOpen = false;
+  touchState.joystick.active = false;
+  touchState.mapTouches.clear();
+  touchState.twoFinger = null;
+  game = { time:0, state:'playing', winner:null, waveTimer:6, waveNum:0, hintT:16 };
+
+  ancientR = makeAncient(R, ANCIENT_POS[R].x, ANCIENT_POS[R].y);
+  ancientD = makeAncient(D, ANCIENT_POS[D].x, ANCIENT_POS[D].y);
+  for(const [t,x,y] of TOWER_DEFS) makeTower(t,x,y);
+
+  player = makeHero(R, FOUNTAIN[R].x, FOUNTAIN[R].y, true, 'mid', selectedClass);
+  player.gold = 300;
+  setupPlayerAbilities(player, selectedClass);
+
+  const eh = makeHero(D, FOUNTAIN[D].x, FOUNTAIN[D].y, false, 'mid', 0);
+  setupAIAbilities(eh);
+
+  initCourier();
+  cam.x = player.x; cam.y = player.y;
+  spawnWave(); spawnWave();
+  game.waveTimer = 26;
+  if(!mapReady) buildMap();
+  computeUILayout();
+  canvas.focus();
+}
+
+function spawnWave(){
+  game.waveNum++;
+  for(const laneName of LANE_NAMES){
+    const path = LANES[laneName];
+    for(let team=0; team<2; team++){
+      const start = (team===R) ? path[0] : path[path.length-1];
+      for(let i=0;i<4;i++){
+        const isRanged = (i===3);
+        const ang=Math.random()*TAU, rad=rnd(0,48);
+        makeUnit({team,kind:'creep',lane:laneName,
+          x:start.x+Math.cos(ang)*rad, y:start.y+Math.sin(ang)*rad,
+          pathIndex:(team===R)?1:path.length-2, pathDir:(team===R)?1:-1,
+          radius:isRanged?10:13, maxHp:isRanged?95:150,
+          attackDamage:isRanged?15:12, attackRange:isRanged?165:48,
+          attackCooldown:isRanged?1.15:1.0, aggroRange:265,
+          speed:isRanged?80:86, ranged:isRanged, gold:26, xp:22
+        });
+      }
+    }
+  }
+}
+
+/* =========================================================
+   МОБИЛЬНЫЕ СПОСОБНОСТИ (автоцель)
+   ========================================================= */
+function castAbilityMobile(index){
+  if(!player || !player.abilities) return;
+  const ab = player.abilities[index];
+  if(!ab || ab.cdLeft > 0 || player.mana < ab.mana) return;
+
+  // Ближайший враг в радиусе 550
+  let target = null, minD = Infinity;
+  for(const u of units){
+    if(u.dead || u.team === player.team) continue;
+    if(u.kind === 'ancient' && shieldCache[u.team]) continue;
+    const d = dist(player, u);
+    if(d < 550 && d < minD){ minD = d; target = u; }
+  }
+
+  let wx, wy;
+  if(target){ wx = target.x; wy = target.y; }
+  else if(touchState.joystick.active && touchState.joystick.strength > 0.2){
+    const a = Math.atan2(touchState.joystick.dy, touchState.joystick.dx);
+    wx = player.x + Math.cos(a) * 220;
+    wy = player.y + Math.sin(a) * 220;
+  } else { wx = player.x + 200; wy = player.y; }
+
+  ab.cast(player, wx, wy);
+  ab.cdLeft = ab.cd;
+  player.mana -= ab.mana;
+}
+
+/* =========================================================
+   ТАЧ-ВВОД
+   ========================================================= */
+function checkUIHit(x, y, id){
+  // Джойстик
+  const j = uiLayout.joystick;
+  if(!touchState.joystick.active && distXY(x, y, j.baseX, j.baseY) < j.radius * 1.6){
+    touchState.joystick = { active:true, id, startX:x, startY:y, dx:0, dy:0, strength:0 };
+    return true;
+  }
+  // Способности
+  if(appState === 'playing' && player && !player.dead){
+    for(const btn of uiLayout.abilities){
+      if(distXY(x, y, btn.x, btn.y) < btn.radius * 1.4){ castAbilityMobile(btn.index); return true; }
+    }
+  }
+  // Магазин
+  if(appState === 'playing' && canShop()){
+    if(distXY(x, y, uiLayout.shop.x, uiLayout.shop.y) < uiLayout.shop.radius * 1.3){
+      shopOpen = !shopOpen;
+      return true;
+    }
+  }
+  // Зум
+  if(distXY(x, y, uiLayout.zoomIn.x, uiLayout.zoomIn.y) < uiLayout.zoomIn.radius * 1.3){
+    zoom = clamp(zoom + 0.15, 0.5, 1.8); return true;
+  }
+  if(distXY(x, y, uiLayout.zoomOut.x, uiLayout.zoomOut.y) < uiLayout.zoomOut.radius * 1.3){
+    zoom = clamp(zoom - 0.15, 0.5, 1.8); return true;
+  }
+  // Закрыть магазин
+  if(shopOpen && window.shopCloseRect){
+    const r = window.shopCloseRect;
+    if(x >= r.x && x <= r.x+r.w && y >= r.y && y <= r.y+r.h){ shopOpen = false; return true; }
+  }
+  // Предметы магазина
+  if(shopOpen && window.shopItemRects){
+    for(const r of window.shopItemRects){
+      if(x >= r.x && x <= r.x+r.w && y >= r.y && y <= r.y+r.h){
+        if(r.canAfford) buyItem(r.index);
+        return true;
+      }
+    }
+  }
+  // Байбек
+  if(player && player.dead && window.buybackRect){
+    const b = window.buybackRect;
+    if(x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h){
+      if(b.canBuy) buyback();
+      return true;
+    }
+  }
+  // Меню
+  if(appState === 'menu'){
+    if(window.cardRects){
+      for(let i=0; i<window.cardRects.length; i++){
+        const r = window.cardRects[i];
+        if(x >= r.x && x <= r.x+r.w && y >= r.y && y <= r.y+r.h){ selectedClass = i; return true; }
+      }
+    }
+    if(window.btnRect){
+      const b = window.btnRect;
+      if(x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h){ startGame(); return true; }
+    }
+  }
+  // Game Over → выход в меню
+  if(appState === 'over'){ appState = 'menu'; return true; }
+  return false;
+}
+
+function handleTouchStart(e){
+  e.preventDefault();
+  lastInputWasTouch = true;
+  for(const t of e.changedTouches){
+    const x = t.clientX, y = t.clientY, id = t.identifier;
+    if(checkUIHit(x, y, id)) continue;
+    touchState.mapTouches.set(id, {
+      startX: x, startY: y, curX: x, curY: y, lastX: x, lastY: y,
+      startTime: Date.now(), moved: false
+    });
+  }
+}
+
+function handleTouchMove(e){
+  e.preventDefault();
+  for(const t of e.changedTouches){
+    const id = t.identifier, x = t.clientX, y = t.clientY;
+
+    // Джойстик
+    if(touchState.joystick.active && touchState.joystick.id === id){
+      const j = uiLayout.joystick;
+      const dx = x - j.baseX, dy = y - j.baseY;
+      const d = Math.hypot(dx, dy);
+      const maxR = j.radius;
+      if(d < maxR){ touchState.joystick.dx = dx/maxR; touchState.joystick.dy = dy/maxR; touchState.joystick.strength = d/maxR; }
+      else { touchState.joystick.dx = dx/d; touchState.joystick.dy = dy/d; touchState.joystick.strength = 1; }
+      continue;
+    }
+
+    // Карта
+    const tc = touchState.mapTouches.get(id);
+    if(tc){
+      tc.curX = x; tc.curY = y;
+      if(distXY(tc.startX, tc.startY, x, y) > 15) tc.moved = true;
+    }
+  }
+
+  // Двухпальцевый жест
+  if(touchState.mapTouches.size >= 2){
+    const arr = [...touchState.mapTouches.values()].slice(0, 2);
+    const avgX = (arr[0].curX + arr[1].curX) / 2;
+    const avgY = (arr[0].curY + arr[1].curY) / 2;
+    const d = distXY(arr[0].curX, arr[0].curY, arr[1].curX, arr[1].curY);
+
+    if(!touchState.twoFinger){
+      touchState.twoFinger = { startDist: d, startZoom: zoom, lastAvgX: avgX, lastAvgY: avgY };
+    } else {
+      const panX = avgX - touchState.twoFinger.lastAvgX;
+      const panY = avgY - touchState.twoFinger.lastAvgY;
+      camOffset.x -= panX / zoom;
+      camOffset.y -= panY / zoom;
+      const ratio = d / touchState.twoFinger.startDist;
+      zoom = clamp(touchState.twoFinger.startZoom * ratio, 0.5, 1.8);
+      touchState.twoFinger.lastAvgX = avgX;
+      touchState.twoFinger.lastAvgY = avgY;
+    }
+  }
+}
+
+function handleTouchEnd(e){
+  e.preventDefault();
+  for(const t of e.changedTouches){
+    const id = t.identifier;
+    // Джойстик
+    if(touchState.joystick.active && touchState.joystick.id === id){
+      touchState.joystick.active = false;
+      touchState.joystick.id = null;
+      touchState.joystick.dx = 0; touchState.joystick.dy = 0; touchState.joystick.strength = 0;
+      continue;
+    }
+    // Тап на карте
+    const tc = touchState.mapTouches.get(id);
+    if(tc){
+      const dt = Date.now() - tc.startTime;
+      const d = distXY(tc.startX, tc.startY, tc.curX, tc.curY);
+      if(dt < 350 && d < 25 && !tc.moved){
+        handleMapTap(tc.curX, tc.curY);
+      }
+      touchState.mapTouches.delete(id);
+    }
+  }
+  if(touchState.mapTouches.size < 2) touchState.twoFinger = null;
+}
+
+function handleMapTap(sx, sy){
+  if(appState !== 'playing' || !player || player.dead) return;
+  const wp = screenToWorld(sx, sy);
+  let clickedEnemy = null;
+  for(const u of units){
+    if(u.dead || u.team === player.team) continue;
+    if(u.kind === 'ancient' && shieldCache[u.team]) continue;
+    if(distXY(wp.x, wp.y, u.x, u.y) < u.radius + 30/zoom){ clickedEnemy = u; break; }
+  }
+  if(clickedEnemy){
+    player.attackTarget = clickedEnemy;
+    player.moveTarget = null;
+  } else {
+    player.moveTarget = { x: wp.x, y: wp.y };
+    player.attackTarget = null;
+  }
+}
+
+window.addEventListener('touchstart', handleTouchStart, { passive: false });
+window.addEventListener('touchmove', handleTouchMove, { passive: false });
+window.addEventListener('touchend', handleTouchEnd, { passive: false });
+window.addEventListener('touchcancel', handleTouchEnd, { passive: false });
+
+/* =========================================================
+   ОБНОВЛЕНИЕ
+   ========================================================= */
+function update(dt){
+  if(appState !== 'playing' || game.state === 'over') return;
+  game.time += dt;
+  if(game.hintT>0) game.hintT-=dt;
+  if(shieldMsgCd>0) shieldMsgCd-=dt;
+  updateShieldCache();
+  updateCourier(dt);
+
+  if(player && player.buybackCd > 0) player.buybackCd -= dt;
+
+  // Управление джойстиком
+  if(player && !player.dead && touchState.joystick.active && touchState.joystick.strength > 0.15){
+    const a = Math.atan2(touchState.joystick.dy, touchState.joystick.dx);
+    const moveDist = 220 * touchState.joystick.strength;
+    player.moveTarget = { x: player.x + Math.cos(a) * moveDist, y: player.y + Math.sin(a) * moveDist };
+    player.attackTarget = null;
+    // Автоцентрирование камеры при движении
+    camOffset.x *= 0.92;
+    camOffset.y *= 0.92;
+  }
+
+  game.waveTimer -= dt;
+  if(game.waveTimer <= 0){ spawnWave(); game.waveTimer = 28; }
+
+  for(const u of units){
+    if(u.dead){
+      if(u.kind==='hero'){ u.respawnTimer -= dt; if(u.respawnTimer <= 0) respawnHero(u); }
+      continue;
+    }
+    if(u.slowT>0) u.slowT-=dt;
+    if(u.shieldT>0) u.shieldT-=dt;
+    if(u.attackTimer>0) u.attackTimer-=dt;
+
+    if(u.isPlayer && u.abilities) for(const ab of u.abilities) if(ab.cdLeft>0) ab.cdLeft-=dt;
+
+    if(u.isPlayer && !u.dead && u.attackTarget && !u.attackTarget.dead){
+      const t = u.attackTarget;
+      const d = dist(u,t);
+      if(d > u.attackRange){
+        // Не двигаться к цели если джойстик активен
+        if(!(touchState.joystick.active && touchState.joystick.strength > 0.15)){
+          u.moveTarget = {x: t.x, y: t.y};
+        }
+      } else {
+        u.moveTarget = null;
+        if(u.attackTimer <= 0){
+          u.attackTimer = u.attackCooldown;
+          if (u.ranged) {
+            const a = Math.atan2(t.y-u.y, t.x-u.x);
+            projectiles.push({kind:'linear',x:u.x,y:u.y,vx:Math.cos(a)*600,vy:Math.sin(a)*600,life:1.2,radius:7,pierce:false,damage:u.attackDamage,team:u.team,owner:u,color:'#66ccff'});
+          } else { applyDamage(t, u.attackDamage, u); }
+        }
+      }
+    } else if(u.isPlayer && u.attackTarget && u.attackTarget.dead){ u.attackTarget = null; }
+
+    if(u.kind==='hero' && !u.isPlayer && !u.dead) aiHeroUpdate(u, dt);
+    if(u.kind==='creep') followPath(u, dt);
+    if(u.kind==='tower') towerUpdate(u, dt);
+
+    if(u.moveTarget){
+      const dx = u.moveTarget.x - u.x, dy = u.moveTarget.y - u.y;
+      const d = Math.hypot(dx,dy);
+      if(d < 5) u.moveTarget = null;
+      else {
+        const spd = u.speed * (u.slowT>0 ? (1-u.slowAmt) : 1);
+        u.x += (dx/d) * spd * dt; u.y += (dy/d) * spd * dt;
+      }
+    }
+  }
+
+  for(let i=projectiles.length-1; i>=0; i--){
+    const p = projectiles[i];
+    p.life -= dt;
+    if(p.life <= 0){ projectiles.splice(i,1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    let hit = false;
+    for(const u of units){
+      if(u.dead || u.team === p.team) continue;
+      if(p.hitSet && p.hitSet.has(u)) continue;
+      if(distXY(p.x,p.y,u.x,u.y) < u.radius + p.radius){
+        applyDamage(u, p.damage, p.owner);
+        burst(p.x, p.y, 5, p.color, 0.3, 100);
+        if(p.pierce){ p.hitSet.add(u); } else { hit = true; break; }
+      }
+    }
+    if(hit) projectiles.splice(i,1);
+  }
+
+  for(let i=effects.length-1; i>=0; i--){
+    const e = effects[i];
+    e.t += dt;
+    if(e.kind === 'aoe' && !e.done && e.t >= e.delay){
+      e.done = true;
+      burst(e.x, e.y, 40, e.color, 1.2, 300);
+      for(const u of units){
+        if(!u.dead && u.team !== e.team && distXY(e.x,e.y,u.x,u.y) < e.r + u.radius){
+          applyDamage(u, e.damage, e.owner);
+          if(e.isRain){ u.slowT = 2.0; u.slowAmt = 0.3; }
+        }
+      }
+    }
+    if(e.t >= e.delay + e.dur) effects.splice(i,1);
+  }
+
+  for(let i=particles.length-1; i>=0; i--){
+    const p = particles[i];
+    p.life -= dt; p.x += p.vx*dt; p.y += p.vy*dt;
+    p.vx *= 0.95; p.vy *= 0.95;
+    if(p.life <= 0) particles.splice(i,1);
+  }
+  for(let i=floats.length-1; i>=0; i--){
+    const f = floats[i];
+    f.life -= dt; f.y -= 30*dt;
+    if(f.life <= 0) floats.splice(i,1);
+  }
+
+  updateCamera(dt);
+}
+
+function followPath(u, dt){
+  const path = LANES[u.lane];
+  if(!path) return;
+  const target = path[u.pathIndex];
+  if(!target) return;
+  const dx = target.x - u.x, dy = target.y - u.y;
+  const d = Math.hypot(dx,dy);
+  if(d < 30){ u.pathIndex += u.pathDir; if(u.pathIndex >= path.length) u.pathIndex = path.length-1; if(u.pathIndex < 0) u.pathIndex = 0; }
+  else { const spd = u.speed * (u.slowT>0 ? (1-u.slowAmt) : 1); u.x += (dx/d) * spd * dt; u.y += (dy/d) * spd * dt; }
+  if(u.attackTimer <= 0){
+    const enemy = findEnemy(u, u.aggroRange, false);
+    if(enemy){
+      u.attackTimer = u.attackCooldown;
+      if(u.ranged){
+        const a = Math.atan2(enemy.y-u.y, enemy.x-u.x);
+        projectiles.push({kind:'linear',x:u.x,y:u.y,vx:Math.cos(a)*500,vy:Math.sin(a)*500,life:1.5,radius:6,pierce:false,damage:u.attackDamage,team:u.team,owner:u,color:TEAM_COLOR[u.team]});
+      } else { applyDamage(enemy, u.attackDamage, u); }
+    }
+  }
+}
+function towerUpdate(u, dt){
+  if(u.attackTimer <= 0){
+    const enemy = findEnemy(u, u.attackRange, true);
+    if(enemy){
+      u.attackTimer = u.attackCooldown;
+      const a = Math.atan2(enemy.y-u.y, enemy.x-u.x);
+      projectiles.push({kind:'linear',x:u.x,y:u.y,vx:Math.cos(a)*600,vy:Math.sin(a)*600,life:1.2,radius:10,pierce:false,damage:u.attackDamage,team:u.team,owner:u,color:TEAM_COLOR[u.team]});
+    }
+  }
+}
+function aiHeroUpdate(u, dt){
+  if(u.dead) return;
+  for(const ab of u.abilities) if(ab.cdLeft > 0) ab.cdLeft -= dt;
+  const enemy = findEnemy(u, u.attackRange, true);
+  if(enemy){
+    u.attackTarget = enemy;
+    u.moveTarget = null;
+    if(u.attackTimer <= 0){
+      u.attackTimer = u.attackCooldown;
+      const a = Math.atan2(enemy.y-u.y, enemy.x-u.x);
+      projectiles.push({kind:'linear',x:u.x,y:u.y,vx:Math.cos(a)*640,vy:Math.sin(a)*640,life:1.1,radius:8,pierce:false,damage:u.attackDamage,team:u.team,owner:u,color:'#ff7a3d'});
+    }
+    if(u.abilities[0].cdLeft <= 0 && u.mana >= u.abilities[0].mana){
+      u.abilities[0].cdLeft = u.abilities[0].cd; u.mana -= u.abilities[0].mana; u.abilities[0].cast(u, enemy.x, enemy.y);
+    }
+    if(u.hp < u.maxHp * 0.4 && u.abilities[1].cdLeft <= 0 && u.mana >= u.abilities[1].mana){
+      u.abilities[1].cdLeft = u.abilities[1].cd; u.mana -= u.abilities[1].mana; u.abilities[1].cast(u);
+    }
+    if(dist(u, enemy) > u.attackRange * 0.9) u.moveTarget = {x: enemy.x, y: enemy.y};
+  } else {
+    const path = LANES[u.lane];
+    if(path && u.pathIndex !== undefined){
+      const target = path[u.pathIndex];
+      if(target){
+        if(distXY(u.x,u.y,target.x,target.y) < 50){ u.pathIndex += u.pathDir; if(u.pathIndex >= path.length) u.pathIndex = path.length-1; if(u.pathIndex < 0) u.pathIndex = 0; }
+        u.moveTarget = {x: target.x, y: target.y};
+      }
+    }
+  }
+}
+
+function updateCamera(dt){
+  if(!player) return;
+  let tx = player.x, ty = player.y;
+
+  // Edge-scroll только на ПК
+  if(!isMobile){
+    const EDGE = 40, SPEED = 600;
+    if(mouse.x < EDGE) camOffset.x -= SPEED * dt;
+    if(mouse.x > W - EDGE) camOffset.x += SPEED * dt;
+    if(mouse.y < EDGE) camOffset.y -= SPEED * dt;
+    if(mouse.y > H - EDGE) camOffset.y += SPEED * dt;
+  }
+
+  camOffset.x = clamp(camOffset.x, -800, 800);
+  camOffset.y = clamp(camOffset.y, -800, 800);
+
+  cam.x += (tx + camOffset.x - cam.x) * 5 * dt;
+  cam.y += (ty + camOffset.y - cam.y) * 5 * dt;
+
+  const viewW = W / zoom, viewH = H / zoom;
+  if(viewW < MAP) cam.x = clamp(cam.x, viewW/2, MAP - viewW/2); else cam.x = MAP/2;
+  if(viewH < MAP) cam.y = clamp(cam.y, viewH/2, MAP - viewH/2); else cam.y = MAP/2;
+}
+
+/* =========================================================
+   ОТРИСОВКА
+   ========================================================= */
+function draw(){
+  ctx.fillStyle = '#04070b'; ctx.fillRect(0,0,W,H);
+
+  if(appState === 'menu'){ drawMenu(); return; }
+  if(appState === 'over'){ drawGameOver(); return; }
+
+  ctx.save();
+  ctx.translate(W/2, H/2);
+  ctx.scale(zoom, zoom);
+  ctx.translate(-cam.x, -cam.y);
+
+  if(mapReady) ctx.drawImage(mapCanvas, 0, 0);
+
+  for(const team of [R,D]){
+    const a = team===R ? ancientR : ancientD;
+    if(a && !a.dead){
+      ctx.fillStyle = TEAM_COLOR[team];
+      ctx.beginPath(); ctx.arc(a.x, a.y, a.radius, 0, TAU); ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.stroke();
+      drawHealthBar(a, a.maxHp, a.hp, a.x, a.y - a.radius - 20, 80);
+    }
+  }
+
+  for(const u of units){
+    if(u.dead || u.kind === 'ancient') continue;
+    const col = TEAM_COLOR[u.team];
+
+    if(u.kind === 'tower'){
+      ctx.fillStyle = '#333'; ctx.fillRect(u.x-20, u.y-30, 40, 60);
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(u.x, u.y-30, 20, 0, TAU); ctx.fill();
+      drawHealthBar(u, u.maxHp, u.hp, u.x, u.y - 55, 50);
+    } else if(u.kind === 'creep'){
+      ctx.fillStyle = col;
+      ctx.fillRect(u.x-u.radius, u.y-u.radius, u.radius*2, u.radius*2);
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.strokeRect(u.x-u.radius, u.y-u.radius, u.radius*2, u.radius*2);
+      drawHealthBar(u, u.maxHp, u.hp, u.x, u.y - u.radius - 6, 24);
+    } else if(u.kind === 'hero'){
+      ctx.save(); ctx.translate(u.x, u.y);
+      ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.beginPath(); ctx.ellipse(0, 12, 16, 8, 0, 0, TAU); ctx.fill();
+      ctx.fillStyle = u.isPlayer ? '#4a90e2' : '#d93636';
+      ctx.beginPath(); ctx.arc(0, 0, 16, 0, TAU); ctx.fill();
+      ctx.fillStyle = '#ffccaa'; ctx.beginPath(); ctx.arc(0, -12, 8, 0, TAU); ctx.fill();
+      if (u.ranged) { ctx.strokeStyle = '#ddd'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(10, -5); ctx.lineTo(20, 15); ctx.stroke(); }
+      else { ctx.fillStyle = '#aaa'; ctx.fillRect(12, -10, 4, 25); }
+      ctx.strokeStyle = u.isPlayer ? '#fff' : '#ffcc00'; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(0, 0, 16, 0, TAU); ctx.stroke();
+      if (u.isPlayer) {
+        ctx.fillStyle = '#5fe07a'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('ВЫ', 0, -35);
+        const bounce = Math.sin(Date.now() * 0.005) * 4;
+        ctx.fillStyle = '#5fe07a';
+        ctx.beginPath(); ctx.moveTo(0, -25 + bounce); ctx.lineTo(-6, -32 + bounce); ctx.lineTo(6, -32 + bounce); ctx.fill();
+      }
+      if (u.shieldT > 0) {
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.globalAlpha = 0.5 + Math.sin(Date.now()*0.01)*0.5;
+        ctx.beginPath(); ctx.arc(0, 0, 22, 0, TAU); ctx.stroke(); ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+      drawHealthBar(u, u.maxHp, u.hp, u.x, u.y - 45, 40);
+      if(u.mana !== undefined) drawManaBar(u, u.maxMana, u.mana, u.x, u.y - 37, 40);
+    }
+  }
+
+  if(courier){
+    ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(courier.x, courier.y + 8, 8, 4, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(courier.x, courier.y, courier.radius, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.stroke();
+    if(courier.items.length > 0){
+      ctx.fillStyle = '#ffdd66'; ctx.fillRect(courier.x - 6, courier.y - 14, 12, 10);
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 1; ctx.strokeRect(courier.x - 6, courier.y - 14, 12, 10);
+    }
+  }
+
+  for(const p of projectiles){
+    ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.radius, 0, TAU); ctx.fill();
+  }
+  for(const e of effects){
+    if(e.kind === 'ring'){
+      const prog = e.t / e.dur; const r = lerp(e.r0, e.r1, prog);
+      ctx.strokeStyle = e.color; ctx.lineWidth = e.width; ctx.globalAlpha = 1 - prog;
+      ctx.beginPath(); ctx.arc(e.x, e.y, r, 0, TAU); ctx.stroke(); ctx.globalAlpha = 1;
+    }
+    if(e.kind === 'aoe'){
+      if(e.t < e.delay){
+        ctx.fillStyle = 'rgba(255,100,0,0.2)';
+        ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, TAU); ctx.fill();
+        ctx.strokeStyle = e.color; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, TAU); ctx.stroke();
+      } else if(!e.done){
+        ctx.fillStyle = 'rgba(255,150,50,0.6)';
+        ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, TAU); ctx.fill();
+      }
+    }
+  }
+  for(const p of particles){
+    const alpha = p.life / p.maxLife;
+    ctx.globalAlpha = alpha; ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size * alpha, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'center';
+  for(const f of floats){
+    ctx.globalAlpha = f.life / f.maxLife; ctx.fillStyle = f.color; ctx.font = 'bold 16px sans-serif';
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+    ctx.strokeText(f.text, f.x, f.y); ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if(isMobile) drawMobileUI();
+  drawHUD();
+  if(player && player.dead) drawDeathOverlay();
+  if(shopOpen) drawShop();
+}
+
+function drawHealthBar(u, max, cur, x, y, w){
+  ctx.fillStyle = '#000'; ctx.fillRect(x - w/2, y, w, 6);
+  ctx.fillStyle = u.team === R ? '#5fe07a' : '#ff5a4a';
+  ctx.fillRect(x - w/2, y, w * clamp(cur/max, 0, 1), 6);
+}
+function drawManaBar(u, max, cur, x, y, w){
+  ctx.fillStyle = '#000'; ctx.fillRect(x - w/2, y, w, 4);
+  ctx.fillStyle = '#4a90e2';
+  ctx.fillRect(x - w/2, y, w * clamp(cur/max, 0, 1), 4);
+}
+
+function drawHUD(){
+  if(!player) return;
+
+  if(isMobile){
+    // Компактный HUD на мобилке (сверху-слева)
+    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(10, 10, 220, 88);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(`HP: ${Math.round(player.hp)}/${player.maxHp}`, 20, 32);
+    ctx.fillStyle = '#4a90e2'; ctx.fillText(`MP: ${Math.round(player.mana)}/${player.maxMana}`, 20, 52);
+    ctx.fillStyle = '#ffdd66'; ctx.fillText(`Gold: ${Math.floor(player.gold)}`, 20, 72);
+    ctx.fillStyle = '#fff'; ctx.fillText(`K:${player.kills} D:${player.deaths} Lv:${player.level}`, 20, 92);
+    // Курьер
+    if(courier && courier.items.length > 0){
+      ctx.fillStyle = '#ffdd66'; ctx.font = 'bold 12px sans-serif';
+      ctx.fillText(`Курьер: ${courier.items.length} предм.`, 240, 32);
+    }
+    return;
+  }
+
+  // Десктоп HUD
+  ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(20, H - 130, 300, 110);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(`HP: ${Math.round(player.hp)} / ${player.maxHp}`, 35, H - 100);
+  ctx.fillStyle = '#4a90e2'; ctx.fillText(`MP: ${Math.round(player.mana)} / ${player.maxMana}`, 35, H - 75);
+  ctx.fillStyle = '#ffdd66'; ctx.fillText(`Золото: ${Math.floor(player.gold)}`, 35, H - 50);
+  ctx.fillStyle = '#fff'; ctx.fillText(`Убийств: ${player.kills}  Смертей: ${player.deaths}  Ур: ${player.level}`, 35, H - 25);
+
+  if(player.abilities){
+    const startX = W/2 - (player.abilities.length * 65)/2;
+    for(let i=0;i<player.abilities.length;i++){
+      const ab = player.abilities[i];
+      const x = startX + i*65, y = H - 80;
+      ctx.fillStyle = ab.cdLeft > 0 ? 'rgba(50,50,50,0.8)' : 'rgba(0,100,200,0.8)';
+      ctx.fillRect(x, y, 55, 55);
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(x, y, 55, 55);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(ab.key, x + 27, y + 35);
+      if(ab.cdLeft > 0){
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 18px sans-serif';
+        ctx.fillText(Math.ceil(ab.cdLeft), x + 27, y + 50);
+      }
+      ctx.fillStyle = '#aaa'; ctx.font = '10px sans-serif';
+      ctx.fillText(ab.name, x + 27, y + 70);
+    }
+  }
+
+  if(canShop() && !shopOpen){
+    ctx.fillStyle = 'rgba(95,224,122,0.9)';
+    ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('★ Нажмите B — Магазин ★', W/2, H - 130);
+  }
+
+  ctx.fillStyle = '#888'; ctx.font = '12px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText(`Зум: ${Math.round(zoom*100)}% (колёсико)`, W - 20, H - 20);
+  if(courier && courier.items.length > 0){
+    ctx.fillStyle = '#ffdd66'; ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'left';
+    ctx.fillText(`Курьер везёт ${courier.items.length} предм.`, 340, H - 100);
+  }
+
+  if(game.hintT > 0){
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(W/2 - 300, 20, 600, 40);
+    ctx.fillStyle = '#fff'; ctx.font = '15px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('ЛКМ - движение/атака • Q W E R - способности • B - магазин • Колёсико - зум', W/2, 45);
+  }
+}
+
+function drawMobileUI(){
+  if(appState !== 'playing' || !player) return;
+
+  // === Джойстик ===
+  const j = uiLayout.joystick;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.arc(j.baseX, j.baseY, j.radius, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(j.baseX, j.baseY, j.radius, 0, TAU); ctx.stroke();
+
+  let knobX = j.baseX, knobY = j.baseY;
+  if(touchState.joystick.active){
+    const maxR = j.radius * 0.55;
+    knobX = j.baseX + touchState.joystick.dx * maxR;
+    knobY = j.baseY + touchState.joystick.dy * maxR;
+  }
+  ctx.fillStyle = touchState.joystick.active ? 'rgba(95,224,122,0.75)' : 'rgba(255,255,255,0.35)';
+  ctx.beginPath(); ctx.arc(knobX, knobY, j.radius * 0.4, 0, TAU); ctx.fill();
+  ctx.strokeStyle = touchState.joystick.active ? '#5fe07a' : '#888'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(knobX, knobY, j.radius * 0.4, 0, TAU); ctx.stroke();
+
+  // === Кнопки способностей ===
+  if(player.abilities){
+    for(const btn of uiLayout.abilities){
+      const ab = player.abilities[btn.index];
+      if(!ab) continue;
+      const ready = ab.cdLeft <= 0 && player.mana >= ab.mana;
+
+      ctx.fillStyle = ready ? 'rgba(0,120,200,0.65)' : 'rgba(40,40,40,0.65)';
+      ctx.beginPath(); ctx.arc(btn.x, btn.y, btn.radius, 0, TAU); ctx.fill();
+      ctx.strokeStyle = ready ? '#5fe07a' : '#555'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(btn.x, btn.y, btn.radius, 0, TAU); ctx.stroke();
+
+      // Кулдаун-дуга
+      if(ab.cdLeft > 0){
+        const prog = ab.cdLeft / ab.cd;
+        ctx.fillStyle = 'rgba(0,0,0,0.75)';
+        ctx.beginPath();
+        ctx.moveTo(btn.x, btn.y);
+        ctx.arc(btn.x, btn.y, btn.radius, -Math.PI/2, -Math.PI/2 + TAU * prog);
+        ctx.closePath(); ctx.fill();
+      }
+
+      ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.floor(btn.radius * 0.85)}px sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(ab.key, btn.x, btn.y);
+
+      // Цифра кулдауна
+      if(ab.cdLeft > 0){
+        ctx.fillStyle = '#ffdd66'; ctx.font = `bold ${Math.floor(btn.radius * 0.55)}px sans-serif`;
+        ctx.fillText(Math.ceil(ab.cdLeft), btn.x, btn.y + btn.radius * 0.35);
+      }
+    }
+  }
+
+  // === Кнопка магазина ===
+  if(canShop()){
+    const s = uiLayout.shop;
+    ctx.fillStyle = 'rgba(255,200,0,0.8)';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.radius, 0, TAU); ctx.fill();
+    ctx.strokeStyle = '#ffdd66'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.radius, 0, TAU); ctx.stroke();
+    ctx.fillStyle = '#000'; ctx.font = 'bold 32px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('$', s.x, s.y);
+  }
+
+  // === Кнопки зума ===
+  const zi = uiLayout.zoomIn, zo = uiLayout.zoomOut;
+  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+  ctx.beginPath(); ctx.arc(zi.x, zi.y, zi.radius, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(zo.x, zo.y, zo.radius, 0, TAU); ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(zi.x, zi.y, zi.radius, 0, TAU); ctx.stroke();
+  ctx.beginPath(); ctx.arc(zo.x, zo.y, zo.radius, 0, TAU); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('+', zi.x, zi.y);
+  ctx.fillText('−', zo.x, zo.y);
+
+  ctx.textBaseline = 'alphabetic';
+}
+
+function drawDeathOverlay(){
+  const cx = W/2, cy = H/2;
+  ctx.fillStyle = 'rgba(60,0,0,0.35)'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = 'rgba(0,0,0,0.88)';
+  const pw = Math.min(560, W - 40);
+  const ph = Math.min(260, H - 100);
+  ctx.fillRect(cx - pw/2, cy - ph/2, pw, ph);
+  ctx.strokeStyle = '#ff5a4a'; ctx.lineWidth = 3;
+  ctx.strokeRect(cx - pw/2, cy - ph/2, pw, ph);
+
+  ctx.fillStyle = '#ff5a4a'; ctx.font = 'bold 40px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('ВЫ ПОГИБЛИ', cx, cy - ph/2 + 60);
+
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 60px sans-serif';
+  ctx.fillText(Math.ceil(player.respawnTimer), cx, cy - 5);
+
+  const cost = 200 + player.level * 50;
+  const canBuy = player.gold >= cost && player.buybackCd <= 0;
+
+  const btnW = Math.min(280, pw - 60), btnH = 48;
+  const btnX = cx - btnW/2, btnY = cy + 25;
+  ctx.fillStyle = canBuy ? 'rgba(95,224,122,0.9)' : 'rgba(60,60,60,0.9)';
+  ctx.fillRect(btnX, btnY, btnW, btnH);
+  ctx.strokeStyle = canBuy ? '#5fe07a' : '#666'; ctx.lineWidth = 2;
+  ctx.strokeRect(btnX, btnY, btnW, btnH);
+  ctx.fillStyle = canBuy ? '#000' : '#888'; ctx.font = 'bold 20px sans-serif';
+  ctx.fillText(`Выкуп: ${cost}g ${isMobile ? '(тап)' : '(B)'}`, cx, btnY + 31);
+  window.buybackRect = { x: btnX, y: btnY, w: btnW, h: btnH, canBuy, cost };
+
+  if(player.buybackCd > 0){
+    ctx.fillStyle = '#888'; ctx.font = '14px sans-serif';
+    ctx.fillText(`КД выкупа: ${Math.ceil(player.buybackCd)}с`, cx, cy + ph/2 - 15);
+  }
+}
+
+function drawShop(){
+  if(!player) return;
+  const panelW = Math.min(360, W - 20);
+  const panelH = Math.min(500, H - 40);
+  const x = W - panelW - 10;
+  const y = (H - panelH) / 2;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.94)';
+  ctx.fillRect(x, y, panelW, panelH);
+  ctx.strokeStyle = '#5fe07a'; ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, panelW, panelH);
+
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 24px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('МАГАЗИН', x + panelW/2, y + 34);
+
+  // Кнопка закрыть
+  const cw = 32, ch = 32;
+  const closeX = x + panelW - cw - 6, closeY = y + 6;
+  ctx.fillStyle = '#ff5a4a'; ctx.fillRect(closeX, closeY, cw, ch);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('×', closeX + cw/2, closeY + ch/2);
+  ctx.textBaseline = 'alphabetic';
+  window.shopCloseRect = { x: closeX, y: closeY, w: cw, h: ch };
+
+  ctx.font = '14px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffdd66';
+  ctx.fillText(`Золото: ${Math.floor(player.gold)}`, x + 20, y + 62);
+
+  const startY = y + 78;
+  const itemH = Math.min(60, (panelH - 100) / SHOP_ITEMS.length - 4);
+  window.shopItemRects = [];
+
+  for(let i = 0; i < SHOP_ITEMS.length; i++){
+    const item = SHOP_ITEMS[i];
+    const iy = startY + i * (itemH + 4);
+    const canAfford = player.gold >= item.cost;
+
+    ctx.fillStyle = canAfford ? 'rgba(40,120,70,0.4)' : 'rgba(40,40,40,0.5)';
+    ctx.fillRect(x + 12, iy, panelW - 24, itemH);
+    ctx.strokeStyle = canAfford ? '#5fe07a' : '#444'; ctx.lineWidth = 1.5;
+    ctx.strokeRect(x + 12, iy, panelW - 24, itemH);
+
+    const iconS = Math.min(36, itemH - 12);
+    ctx.fillStyle = item.color;
+    ctx.fillRect(x + 20, iy + (itemH - iconS)/2, iconS, iconS);
+
+    ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.min(16, itemH * 0.28)}px sans-serif`; ctx.textAlign = 'left';
+    ctx.fillText(item.name, x + 20 + iconS + 8, iy + itemH/2 - 4);
+    ctx.fillStyle = '#aaa'; ctx.font = `${Math.min(13, itemH * 0.22)}px sans-serif`;
+    ctx.fillText(item.desc, x + 20 + iconS + 8, iy + itemH/2 + 12);
+
+    ctx.fillStyle = canAfford ? '#ffdd66' : '#666'; ctx.font = `bold ${Math.min(16, itemH * 0.28)}px sans-serif`;
+    ctx.textAlign = 'right';
+    ctx.fillText(item.cost + 'g', x + panelW - 20, iy + itemH/2 + 6);
+
+    window.shopItemRects.push({ x: x + 12, y: iy, w: panelW - 24, h: itemH, index: i, canAfford });
+  }
+}
+
+/* =========================================================
+   МЕНЮ
+   ========================================================= */
+function drawMenu(){
+  ctx.fillStyle = '#0a1015'; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.translate(W/2, H/2); ctx.rotate(Math.PI/4);
+  ctx.fillStyle = 'rgba(50,150,200,0.05)';
+  for(let i=0; i<10; i++) ctx.fillRect(-1000, -500 + i*100, 2000, 40);
+  ctx.restore();
+
+  const titleSize = Math.min(64, W * 0.09);
+  ctx.fillStyle = '#fff'; ctx.font = `bold ${titleSize}px sans-serif`; ctx.textAlign = 'center';
+  ctx.fillText('MINI MOBA', W/2, Math.min(120, H * 0.15));
+  ctx.fillStyle = '#5fe07a'; ctx.font = `20px sans-serif`;
+  ctx.fillText('Выберите своего героя', W/2, Math.min(170, H * 0.15) + 40);
+
+  const classes = [
+    { name: 'Стрелок', desc: 'Дальний бой, высокий урон', color: '#ffdd66' },
+    { name: 'Маг', desc: 'Массовый урон, контроль', color: '#66ccff' },
+    { name: 'Рыцарь', desc: 'Танк, ближний бой', color: '#ffaa00' }
+  ];
+
+  const isPortrait = H > W;
+  const cardW = isPortrait ? Math.min(200, W * 0.85) : Math.min(220, (W - 100) / 3);
+  const cardH = isPortrait ? 120 : Math.min(300, H * 0.45);
+  const gap = isPortrait ? 15 : 30;
+
+  let startX, startY;
+  if(isPortrait){
+    startX = W/2 - cardW/2;
+    startY = Math.min(230, H * 0.28);
+  } else {
+    startX = W/2 - (classes.length * cardW + (classes.length-1)*gap)/2;
+    startY = H/2 - cardH/2;
+  }
+
+  for(let i=0; i<classes.length; i++){
+    const cx = isPortrait ? startX : startX + i*(cardW+gap);
+    const cy = isPortrait ? startY + i*(cardH+gap) : startY;
+    const isSel = selectedClass === i;
+
+    ctx.fillStyle = isSel ? 'rgba(255,255,255,0.15)' : 'rgba(0,0,0,0.5)';
+    ctx.fillRect(cx, cy, cardW, cardH);
+    ctx.strokeStyle = isSel ? classes[i].color : '#444';
+    ctx.lineWidth = isSel ? 4 : 2;
+    ctx.strokeRect(cx, cy, cardW, cardH);
+
+    // Иконка
+    const iconR = Math.min(isPortrait ? 30 : 50, cardH * 0.25);
+    const iconX = isPortrait ? cx + iconR + 20 : cx + cardW/2;
+    const iconY = isPortrait ? cy + cardH/2 : cy + cardH * 0.33;
+    ctx.fillStyle = classes[i].color;
+    ctx.beginPath(); ctx.arc(iconX, iconY, iconR, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#000';
+    if (i===0) { ctx.beginPath(); ctx.moveTo(iconX-iconR*0.5,iconY-iconR*0.3); ctx.lineTo(iconX+iconR*0.5,iconY); ctx.lineTo(iconX-iconR*0.5,iconY+iconR*0.3); ctx.fill(); }
+    if (i===1) { ctx.beginPath(); ctx.arc(iconX, iconY, iconR*0.5, 0, TAU); ctx.fill(); }
+    if (i===2) { ctx.fillRect(iconX-iconR*0.55, iconY-iconR*0.3, iconR*1.1, iconR*0.7); }
+
+    ctx.fillStyle = '#fff'; ctx.font = `bold ${Math.min(24, cardH * 0.15)}px sans-serif`; ctx.textAlign = 'left';
+    const textX = isPortrait ? iconX + iconR + 20 : cx + cardW/2;
+    if(isPortrait){
+      ctx.fillText(classes[i].name, textX, cy + cardH/2 - 5);
+      ctx.fillStyle = '#aaa'; ctx.font = '13px sans-serif';
+      ctx.fillText(classes[i].desc, textX, cy + cardH/2 + 18);
+    } else {
+      ctx.textAlign = 'center';
+      ctx.fillText(classes[i].name, textX, cy + cardH * 0.65);
+      ctx.fillStyle = '#aaa'; ctx.font = '14px sans-serif';
+      ctx.fillText(classes[i].desc, textX, cy + cardH * 0.78);
+    }
+
+    if (isSel){
+      ctx.fillStyle = classes[i].color; ctx.font = 'bold 14px sans-serif';
+      ctx.textAlign = isPortrait ? 'right' : 'center';
+      ctx.fillText('ВЫБРАНО', isPortrait ? cx + cardW - 15 : cx + cardW/2, isPortrait ? cy + cardH - 15 : cy + cardH - 20);
+    }
+  }
+
+  const btnW = Math.min(300, W - 60), btnH = 70;
+  const btnX = W/2 - btnW/2;
+  const btnY = isPortrait ? startY + classes.length * (cardH+gap) + 20 : startY + cardH + 40;
+  ctx.fillStyle = '#5fe07a'; ctx.fillRect(btnX, btnY, btnW, btnH);
+  ctx.fillStyle = '#000'; ctx.font = 'bold 30px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('В БОЙ!', W/2, btnY + btnH/2 + 10);
+
+  ctx.fillStyle = '#666'; ctx.font = '12px sans-serif';
+  ctx.fillText(isMobile ? 'Тап по карте — идти • Джойстик — движ. • Кнопки — скиллы' : 'Зум: колёсико • Магазин: B • Курьер летит сам', W/2, btnY + btnH + 30);
+
+  window.btnRect = { x: btnX, y: btnY, w: btnW, h: btnH };
+  window.cardRects = classes.map((_, i) => {
+    if(isPortrait) return { x: startX, y: startY + i*(cardH+gap), w: cardW, h: cardH };
+    return { x: startX + i*(cardW+gap), y: startY, w: cardW, h: cardH };
+  });
+}
+
+function drawGameOver(){
+  ctx.fillStyle = 'rgba(0,0,0,0.85)'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = game.winner === R ? '#5fe07a' : '#ff5a4a';
+  const size = Math.min(64, W * 0.1);
+  ctx.font = `bold ${size}px sans-serif`; ctx.textAlign = 'center';
+  ctx.fillText(game.winner === R ? 'ПОБЕДА СВЕТА' : 'ПОБЕДА ТЬМЫ', W/2, H/2 - 40);
+  ctx.fillStyle = '#fff'; ctx.font = '24px sans-serif';
+  ctx.fillText(game.winner === R ? 'Вы уничтожили Древнего Тьмы!' : 'Ваш Древний уничтожен...', W/2, H/2 + 20);
+  ctx.fillStyle = '#aaa'; ctx.font = '18px sans-serif';
+  ctx.fillText(isMobile ? 'Тап — выход в меню' : 'ПРОБЕЛ — выход в меню', W/2, H/2 + 80);
+}
+
+/* =========================================================
+   ВВОД (мышь / клавиатура)
+   ========================================================= */
+canvas.addEventListener('mousemove', (e)=>{
+  if(lastInputWasTouch) return;
+  mouse.x = e.clientX; mouse.y = e.clientY;
+});
+
+canvas.addEventListener('wheel', (e)=>{
+  e.preventDefault();
+  zoom = clamp(zoom - e.deltaY * 0.001, 0.5, 1.8);
+}, { passive: false });
+
+canvas.addEventListener('mousedown', (e)=>{
+  if(lastInputWasTouch) return;
+  if(e.button !== 0) return;
+
+  if (appState === 'menu') {
+    if (window.cardRects) for (let i=0; i<window.cardRects.length; i++) {
+      const r = window.cardRects[i];
+      if (mouse.x >= r.x && mouse.x <= r.x + r.w && mouse.y >= r.y && mouse.y <= r.y + r.h) selectedClass = i;
+    }
+    if (window.btnRect) {
+      const b = window.btnRect;
+      if (mouse.x >= b.x && mouse.x <= b.x + b.w && mouse.y >= b.y && mouse.y <= b.y + b.h) startGame();
+    }
+    return;
+  }
+  if (appState !== 'playing') return;
+
+  // Закрыть магазин крестиком
+  if (shopOpen && window.shopCloseRect){
+    const r = window.shopCloseRect;
+    if (mouse.x >= r.x && mouse.x <= r.x+r.w && mouse.y >= r.y && mouse.y <= r.y+r.h){ shopOpen = false; return; }
+  }
+  // Купить предмет
+  if (shopOpen && window.shopItemRects) for (const r of window.shopItemRects) {
+    if (mouse.x >= r.x && mouse.x <= r.x+r.w && mouse.y >= r.y && mouse.y <= r.y+r.h) {
+      if (r.canAfford) buyItem(r.index);
+      return;
+    }
+  }
+  // Байбек
+  if (player && player.dead && window.buybackRect){
+    const b = window.buybackRect;
+    if (mouse.x >= b.x && mouse.x <= b.x+b.w && mouse.y >= b.y && mouse.y <= b.y+b.h){
+      if (b.canBuy) buyback();
+      return;
+    }
+  }
+  if (!player || player.dead) return;
+
+  const wp = screenToWorld(mouse.x, mouse.y);
+  let clickedEnemy = null;
+  for(const u of units){
+    if(u.dead || u.team === player.team) continue;
+    if(u.kind === 'ancient' && shieldCache[u.team]) continue;
+    if(distXY(wp.x, wp.y, u.x, u.y) < u.radius + 20/zoom){ clickedEnemy = u; break; }
+  }
+  if(clickedEnemy){ player.attackTarget = clickedEnemy; player.moveTarget = null; }
+  else { player.moveTarget = { x: wp.x, y: wp.y }; player.attackTarget = null; }
+});
+
+window.addEventListener('keydown', (e)=>{
+  if(e.code === 'Space'){
+    if (appState === 'playing') camOffset = {x:0, y:0};
+    else if (appState === 'over') appState = 'menu';
+    e.preventDefault();
+    return;
+  }
+  if(appState !== 'playing') return;
+
+  if(e.code === 'KeyB'){
+    if (player && player.dead) buyback();
+    else if (canShop()) shopOpen = !shopOpen;
+    return;
+  }
+  if(!player || player.dead) return;
+
+  if(e.code === 'KeyQ' && player.abilities) castAbilityDesktop(0);
+  if(e.code === 'KeyW' && player.abilities) castAbilityDesktop(1);
+  if(e.code === 'KeyE' && player.abilities) castAbilityDesktop(2);
+  if(e.code === 'KeyR' && player.abilities) castAbilityDesktop(3);
+  if(e.code === 'Escape' && shopOpen) shopOpen = false;
+});
+
+function castAbilityDesktop(index){
+  const ab = player.abilities[index];
+  if(!ab || ab.cdLeft > 0 || player.mana < ab.mana) return;
+  const wp = screenToWorld(mouse.x, mouse.y);
+  ab.cast(player, wp.x, wp.y);
+  ab.cdLeft = ab.cd;
+  player.mana -= ab.mana;
+}
+
+/* =========================================================
+   ГЛАВНЫЙ ЦИКЛ
+   ========================================================= */
+let lastTime = performance.now();
+function loop(time){
+  const dt = Math.min((time - lastTime) / 1000, 0.05);
+  lastTime = time;
+  try { update(dt); draw(); }
+  catch(err) { console.error("Ошибка:", err); }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
